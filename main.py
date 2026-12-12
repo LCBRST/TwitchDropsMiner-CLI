@@ -20,6 +20,59 @@ from datetime import datetime
 from logging.handlers import RotatingFileHandler
 
 
+def _configure_ssl_contexts_once() -> None:
+    """
+    Stop truststore from reloading the system CA store on every connection.
+
+    ``truststore.inject_into_ssl()`` wraps ``SSLContext.wrap_bio`` so that the
+    operating system's certificate store is configured each time a context is
+    wrapped, and asyncio wraps the context once per *connection*. That means
+    every new TLS connection re-reads and re-parses the whole CA bundle: ~20 ms
+    of CPU here, and the miner opens a new connection for every stream segment
+    it watches. The store does not change while the process runs, so configuring
+    each context the first time it is used is enough; the platform-specific
+    peer verification still runs for every connection.
+
+    Keyed on the context, not on the connector: aiohttp reuses one context per
+    connector, but creates a connector per session (the imported browser
+    session and the saved login have one each).
+    """
+    import ssl
+    import threading
+    import weakref
+
+    try:
+        from truststore._api import _configure_context, _original_SSLContext
+    except (ImportError, AttributeError):
+        # A truststore version without the private pieces we rely on: keep its
+        # (slower, but correct) behaviour rather than guessing.
+        return
+    if getattr(_configure_context, "__module__", "") != "truststore._openssl":
+        # Windows and macOS implement this hook by disabling the built-in
+        # verification for the duration of the wrap, because their own check
+        # runs after the handshake. Skipping that disable would break them,
+        # and the hook is cheap there anyway - only the OpenSSL implementation
+        # re-reads the CA bundle, so only it is safe to call once.
+        return
+
+    configured: weakref.WeakSet = weakref.WeakSet()
+    lock = threading.Lock()
+
+    def wrap_bio(self, *args, **kwargs):
+        ctx = getattr(self, "_ctx", None)
+        if ctx is None:
+            # Not a truststore context; nothing to configure.
+            return _original_SSLContext.wrap_bio(self, *args, **kwargs)
+        if self not in configured:
+            with lock:
+                if self not in configured:
+                    with _configure_context(ctx):
+                        configured.add(self)
+        return ctx.wrap_bio(*args, **kwargs)
+
+    ssl.SSLContext.wrap_bio = wrap_bio
+
+
 def _reap_orphans_now() -> None:
     """
     Collect reparented children, without touching the worker.
@@ -124,6 +177,7 @@ if __name__ == "__main__":
     try:
         import truststore
         truststore.inject_into_ssl()
+        _configure_ssl_contexts_once()
     except ImportError:
         pass
 
